@@ -1,11 +1,20 @@
 name: Release
 
-# Push a tag like v1.2.3 to publish a release. The tag must match
-# GLPICTL_VERSION in the script, and CHANGELOG.md must have a section for it.
+# Publish a release in either way:
+#   - push a tag like v1.2.3, or
+#   - create the release in the GitHub web interface (new tag v1.2.3 on main).
+# The tag must match GLPICTL_VERSION in the script, and CHANGELOG.md must have
+# a section for it. The workflow attaches the files and the release notes;
+# it is safe to run twice.
 
 on:
   push:
     tags: ['v*.*.*']
+  release:
+    types: [published]
+
+concurrency:
+  group: release-${{ github.ref }}
 
 permissions:
   contents: write
@@ -52,5 +61,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "glpictl $GITHUB_REF_NAME" --notes-file notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" \
+              --title "glpictl $GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "glpictl $GITHUB_REF_NAME" --notes-file notes.md
+          fi
