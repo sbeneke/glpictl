@@ -1,0 +1,14 @@
+# /etc/cron.d/glpictl - production system
+#
+# Only upgrades to the version the staging system reports as successful.
+# Schedule it a few hours after the staging run, so there is time to look
+# at the staging system first. If the staging system is unreachable or
+# reports a failure, the upgrade is blocked and cron mails the reason.
+#
+# Note: files in /etc/cron.d must not contain a dot in their name.
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+MAILTO=root
+
+47 6 * * *   root   glpictl upgrade --cron --follow https://glpi-test.example.org/glpi-status.txt

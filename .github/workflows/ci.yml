@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Syntax check
+        run: |
+          bash -n glpictl
+          bash -n tests/run.sh
+          for f in lang/*.sh; do [ -e "$f" ] && bash -n "$f"; done; true
+
+      - name: shellcheck
+        run: shellcheck --severity=style glpictl tests/run.sh
+
+      - name: Unit tests
+        run: sudo tests/run.sh
+
+      - name: Version in script matches CHANGELOG
+        run: |
+          v=$(sed -n 's/^GLPICTL_VERSION=//p' glpictl)
+          grep -q "^## \[$v\]" CHANGELOG.md \
+            || { echo "CHANGELOG.md has no section for $v"; exit 1; }

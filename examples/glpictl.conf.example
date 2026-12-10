@@ -1,0 +1,82 @@
+# /etc/glpictl/glpictl.conf - configuration for glpictl
+#
+# Format: KEY=value, one per line. Quotes are optional. Comments start with #.
+# This file is parsed, not executed. It must be owned by root and must not
+# be writable by group or others.
+#
+# Every setting can be overridden for a single run with an environment
+# variable named GLPICTL_<KEY>, e.g. GLPICTL_KEEP_RELEASES=5.
+#
+# All values below are the built-in defaults. Uncomment what you change.
+
+# ------------------------------------------------------------------ layout
+# Symlink to the active release. Since GLPI 11 the web server's document
+# root is $GLPI_LINK/public.
+#GLPI_LINK=/opt/glpi
+# Unpacked releases, one directory per upgrade.
+#RELEASES_DIR=/opt/glpi-releases
+# Directories outside the release (FHS). "glpictl migrate" moves an existing
+# installation there.
+#CONFIG_DIR=/etc/glpi
+#VAR_DIR=/var/lib/glpi/files
+#MARKETPLACE_DIR=/var/lib/glpi/marketplace
+#GLPI_LOG_DIR=/var/log/glpi
+
+# ------------------------------------------------------------------ glpictl itself
+#BACKUP_DIR=/var/backups/glpi
+#LOG_FILE=/var/log/glpictl.log
+#LOCK_FILE=/run/lock/glpictl.lock
+# Releases to keep (at least 2, rollback needs the previous one).
+#KEEP_RELEASES=3
+# Delete database dumps and config backups older than this many days.
+#KEEP_BACKUP_DAYS=30
+# Minimum free space below RELEASES_DIR, in MB.
+#MIN_FREE_MB=2048
+
+# ------------------------------------------------------------------ system
+#WEB_USER=www-data
+#WEB_GROUP=www-data
+# Reloaded after switching releases to renew the opcache. With mod_php this
+# is the web server (apache2), with PHP-FPM the FPM service (e.g.
+# php8.4-fpm). Empty = do not reload.
+#WEB_SERVICE=apache2
+# systemd unit running GLPI's cron, paused during the upgrade (e.g.
+# glpi-cron.timer). Empty = none. A cron job of the web user calling
+# front/cron.php is detected and waited for automatically.
+#CRON_UNIT=
+
+# ------------------------------------------------------------------ health check
+# URL checked before and after the upgrade. Empty = GLPI's own url_base
+# (Setup > General). "-" = no health check.
+#HEALTH_URL=
+# auto   - try local HTTPS (--resolve), local HTTP with Host header, then remote
+# local  - only via 127.0.0.1
+# remote - only via the public name (includes reverse proxy and DNS)
+# off    - no health check
+#HEALTH_MODE=auto
+
+# ------------------------------------------------------------------ releases
+#GITHUB_API=https://api.github.com/repos/glpi-project/glpi/releases?per_page=50
+# Check the SHA-256 digest GitHub publishes for the release tarball.
+#VERIFY_DIGEST=yes
+
+# ------------------------------------------------------------------ reporting
+# Remembers the last reported new major version, so cron mails it only once.
+# Empty = $BACKUP_DIR/.reported-major. /dev/null = report on every run.
+#MAJOR_STATE=
+# Write the running GLPI version to this file, e.g. for an inventory script.
+#VERSION_FILE=
+
+# ------------------------------------------------------------------ staging / production
+# Staging system: write the result of every run to this file and serve it
+# via HTTP (same as --publish).
+#PUBLISH_FILE=/var/www/html/glpi-status.txt
+# Production system: only upgrade to the version the staging system reports
+# as successful (same as --follow).
+#FOLLOW_URL=https://glpi-test.example.org/glpi-status.txt
+
+# ------------------------------------------------------------------ language
+# Language of messages. Only "en" is built in; translations are looked up in
+# LANG_DIR/<code>.sh (default: <script dir>/lang, then /usr/share/glpictl/lang).
+#LANGUAGE=en
+#LANG_DIR=

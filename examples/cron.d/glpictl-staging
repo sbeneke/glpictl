@@ -1,0 +1,21 @@
+# /etc/cron.d/glpictl - staging system
+#
+# Upgrades first and publishes the result. The production system reads the
+# status file via HTTP and only follows versions the staging system has
+# installed successfully.
+#
+# glpictl is silent when there is nothing to do, so cron only sends mail
+# when something happened:
+#   exit 0 with output  upgrade installed, log in the mail
+#   exit 1              error, recovery hints in the mail
+#   exit 3              new major version available, not installed
+#
+# Note: files in /etc/cron.d must not contain a dot in their name, or cron
+# ignores them silently.
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+MAILTO=root
+
+# An odd minute, so the run does not collide with other jobs.
+17 4 * * *   root   glpictl upgrade --cron --publish /var/www/html/glpi-status.txt

@@ -1,0 +1,17 @@
+# /etc/systemd/system/glpictl.service
+#
+# Alternative to cron. Put options such as --publish or --follow in
+# /etc/glpictl/glpictl.conf (PUBLISH_FILE, FOLLOW_URL) so the unit stays
+# generic. Output goes to the journal: journalctl -u glpictl
+
+[Unit]
+Description=Upgrade GLPI with glpictl
+Documentation=https://github.com/sbeneke/glpictl
+After=network-online.target mariadb.service mysql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/glpictl upgrade --cron
+# Exit code 3 means "new major version available" - not a failure.
+SuccessExitStatus=3

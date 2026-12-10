@@ -1,0 +1,1144 @@
+#!/usr/bin/env bash
+#
+# glpictl - keep a self-hosted GLPI up to date, safely.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Sebastian Beneke
+# https://github.com/sbeneke/glpictl
+#
+# This tool was written with substantial help from Claude, an AI model by
+# Anthropic. Concept, testing and operation: Sebastian Beneke. See README.
+#
+# Unofficial project, not affiliated with or endorsed by Teclib' or the
+# GLPI project. "GLPI" is a trademark of Teclib'.
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option)
+# any later version. It is distributed WITHOUT ANY WARRANTY; see the GNU
+# General Public License for more details: <https://www.gnu.org/licenses/>.
+#
+
+set -Eeuo pipefail
+
+GLPICTL_VERSION=1.0.0
+STATUS_FORMAT=1                       # format of the --publish status file
+
+# =============================================================== i18n
+#
+# Every user-facing message goes through _t "<printf format>" [args...].
+# The English format string is the lookup key. A translation file is a bash
+# snippet that fills the associative array TR, e.g. lang/de.sh:
+#     TR['GLPI is up to date.']='GLPI ist aktuell.'
+# It is loaded when LANGUAGE=<code> is set in the configuration.
+
+declare -A TR=()
+
+_t() {
+    local fmt=$1; shift
+    [[ -n ${TR[$fmt]+x} ]] && fmt=${TR[$fmt]}
+    # shellcheck disable=SC2059   # the format string is the message catalogue
+    printf "$fmt" "$@"
+}
+
+# Unprefixed environment variables read by upgrade_glpi.sh, the predecessor
+# of glpictl. Captured before the defaults below overwrite them, so existing
+# cron jobs keep working. GLPICTL_* variables take precedence.
+declare -A LEGACY_ENV=()
+for _v in PUBLISH_FILE FOLLOW_URL MAJOR_STATE APPVER_FILE; do
+    [[ -n ${!_v+x} ]] && LEGACY_ENV[$_v]=${!_v}
+done
+unset _v
+
+# =============================================================== defaults
+#
+# All of these can be set in the configuration file (KEY=value) and
+# overridden per run with environment variables named GLPICTL_<KEY>.
+
+CONFIG_KEYS=(
+    GLPI_LINK RELEASES_DIR CONFIG_DIR VAR_DIR MARKETPLACE_DIR GLPI_LOG_DIR
+    BACKUP_DIR LOG_FILE LOCK_FILE
+    KEEP_RELEASES KEEP_BACKUP_DAYS MIN_FREE_MB
+    WEB_USER WEB_GROUP WEB_SERVICE CRON_UNIT
+    HEALTH_URL HEALTH_MODE
+    GITHUB_API VERIFY_DIGEST
+    MAJOR_STATE VERSION_FILE PUBLISH_FILE FOLLOW_URL
+    LANGUAGE LANG_DIR
+)
+
+GLPI_LINK=/opt/glpi                   # symlink to the active release (web root parent)
+RELEASES_DIR=/opt/glpi-releases       # unpacked releases
+CONFIG_DIR=/etc/glpi                  # GLPI_CONFIG_DIR
+VAR_DIR=/var/lib/glpi/files           # GLPI_VAR_DIR
+MARKETPLACE_DIR=/var/lib/glpi/marketplace   # GLPI_MARKETPLACE_DIR
+GLPI_LOG_DIR=/var/log/glpi            # GLPI_LOG_DIR
+BACKUP_DIR=/var/backups/glpi
+LOG_FILE=/var/log/glpictl.log
+LOCK_FILE=/run/lock/glpictl.lock
+KEEP_RELEASES=3
+KEEP_BACKUP_DAYS=30
+MIN_FREE_MB=2048
+WEB_USER=www-data
+WEB_GROUP=www-data
+WEB_SERVICE=apache2                   # reloaded after the switch; empty = skip
+CRON_UNIT=""                          # systemd unit paused during upgrade, e.g. glpi-cron.timer
+HEALTH_URL=""                         # empty = GLPI's url_base, "-" = off
+HEALTH_MODE=auto                      # auto | local | remote | off
+GITHUB_API="https://api.github.com/repos/glpi-project/glpi/releases?per_page=50"
+VERIFY_DIGEST=yes                     # check the release tarball's SHA-256
+MAJOR_STATE=""                        # empty = $BACKUP_DIR/.reported-major
+VERSION_FILE=""                       # write the running GLPI version here
+PUBLISH_FILE=""                       # see --publish
+FOLLOW_URL=""                         # see --follow
+LANGUAGE=en
+LANG_DIR=""                           # empty = <script dir>/lang, then /usr/share/glpictl/lang
+
+DEFAULT_CONFIG=/etc/glpictl/glpictl.conf
+
+# =============================================================== output
+
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; ORANGE=$'\033[0;33m'; NC=$'\033[0m'
+[[ -t 1 ]] || { RED=""; GREEN=""; ORANGE=""; NC=""; }
+
+LOG_READY=0                           # 1 once LOG_FILE may be written
+
+ts() { date +'%Y-%m-%d %H:%M:%S'; }
+
+_emit() {                             # _emit <stream 1|2> <text>
+    if [[ $LOG_READY -eq 1 ]]; then
+        if [[ $1 -eq 2 ]]; then printf '%s\n' "$2" | tee -a "$LOG_FILE" >&2
+        else                    printf '%s\n' "$2" | tee -a "$LOG_FILE"
+        fi
+    else
+        printf '%s\n' "$2" >&"$1"
+    fi
+}
+logq() { [[ $LOG_READY -eq 1 ]] && printf '%s %s\n' "$(ts)" "$(_t "$@")" >> "$LOG_FILE"; return 0; }
+log()  { _emit 1 "$(ts) $(_t "$@")"; }
+ok()   { _emit 1 "$(ts)   -> OK: $(_t "$@")"; }
+warn() { _emit 1 "$(ts)   -> ${ORANGE}$(_t "$@")${NC}"; }
+good() { _emit 1 "$(ts)   -> ${GREEN}$(_t "$@")${NC}"; }
+die()  { _emit 2 "$(ts)   -> ${RED}$(_t 'ERROR:') $(_t "$@")${NC}"; exit 1; }
+usage_error() { printf '%s\n%s\n' "$(_t "$@")" "$(_t "Try '%s --help'." "${0##*/}")" >&2; exit 2; }
+
+confirm() {                           # confirm <format> [args] -> 0 = yes
+    local a
+    [[ -t 0 ]] || die 'No terminal. Use --yes or --cron for unattended runs.'
+    read -r -p "    $(_t "$@") [y/N] " a
+    [[ $a =~ ^([yY]|[yY][eE][sS])$ ]]
+}
+
+# =============================================================== configuration
+
+is_config_key() { local k; for k in "${CONFIG_KEYS[@]}"; do [[ $k == "$1" ]] && return 0; done; return 1; }
+
+# shellcheck disable=SC2094   # die() writes to LOG_FILE, never to the config file
+load_config() {                       # load_config <file>
+    local file=$1 line key val n=0 owner mode
+    read -r owner mode < <(stat -c '%U %a' -- "$file")
+    [[ $owner == root ]] || die '%s must be owned by root.' "$file"
+    (( 8#$mode & 8#022 )) && die '%s must not be writable by group or others.' "$file"
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$((n + 1))
+        line=${line#"${line%%[![:space:]]*}"}
+        [[ -z $line || $line == \#* ]] && continue
+        [[ $line =~ ^([A-Z_][A-Z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] \
+            || die '%s:%d: expected KEY=value.' "$file" "$n"
+        key=${BASH_REMATCH[1]}; val=${BASH_REMATCH[2]}
+        if [[ $val =~ ^\"([^\"]*)\"([[:space:]]+#.*)?[[:space:]]*$ ]] \
+        || [[ $val =~ ^\'([^\']*)\'([[:space:]]+#.*)?[[:space:]]*$ ]]; then
+            val=${BASH_REMATCH[1]}
+        else
+            [[ $val =~ ^(.*[^[:space:]])[[:space:]]+#.*$ ]] && val=${BASH_REMATCH[1]}
+            [[ $val =~ ^[[:space:]]*#.*$ ]] && val=""
+            val=${val%"${val##*[![:space:]]}"}
+        fi
+        is_config_key "$key" || die '%s:%d: unknown setting %s.' "$file" "$n" "$key"
+        printf -v "$key" '%s' "$val"
+    done < "$file"
+}
+
+apply_env_overrides() {
+    local k e
+    [[ -n ${LEGACY_ENV[PUBLISH_FILE]+x} ]] && PUBLISH_FILE=${LEGACY_ENV[PUBLISH_FILE]}
+    [[ -n ${LEGACY_ENV[FOLLOW_URL]+x}   ]] && FOLLOW_URL=${LEGACY_ENV[FOLLOW_URL]}
+    [[ -n ${LEGACY_ENV[MAJOR_STATE]+x}  ]] && MAJOR_STATE=${LEGACY_ENV[MAJOR_STATE]}
+    [[ -n ${LEGACY_ENV[APPVER_FILE]+x}  ]] && VERSION_FILE=${LEGACY_ENV[APPVER_FILE]}
+    for k in "${CONFIG_KEYS[@]}"; do
+        e="GLPICTL_$k"
+        [[ -n ${!e+x} ]] && printf -v "$k" '%s' "${!e}"
+    done
+    return 0
+}
+
+load_translations() {
+    local dir f
+    [[ -z $LANGUAGE || $LANGUAGE == en ]] && return 0
+    [[ $LANGUAGE =~ ^[a-z]{2}([_-][A-Za-z]{2})?$ ]] || die 'Invalid LANGUAGE: %s' "$LANGUAGE"
+    for dir in ${LANG_DIR:+"$LANG_DIR"} "$(dirname -- "$(readlink -f -- "$0")")/lang" /usr/share/glpictl/lang; do
+        f="$dir/$LANGUAGE.sh"
+        if [[ -r $f ]]; then
+            # shellcheck source=/dev/null
+            source "$f"
+            return 0
+        fi
+    done
+    warn 'No translation for language "%s", using English.' "$LANGUAGE"
+}
+
+validate_config() {
+    local k
+    for k in KEEP_RELEASES KEEP_BACKUP_DAYS MIN_FREE_MB; do
+        [[ ${!k} =~ ^[0-9]+$ ]] || die '%s must be a number, got "%s".' "$k" "${!k}"
+    done
+    [[ $KEEP_RELEASES -ge 2 ]] || die 'KEEP_RELEASES must be at least 2 (rollback needs the previous release).'
+    for k in GLPI_LINK RELEASES_DIR CONFIG_DIR VAR_DIR MARKETPLACE_DIR GLPI_LOG_DIR BACKUP_DIR; do
+        [[ ${!k} == /* ]] || die '%s must be an absolute path, got "%s".' "$k" "${!k}"
+    done
+    case $HEALTH_MODE in auto|local|remote|off) ;; *) die 'HEALTH_MODE must be auto, local, remote or off.' ;; esac
+    case $VERIFY_DIGEST in yes|no) ;; *) die 'VERIFY_DIGEST must be yes or no.' ;; esac
+    GLPI_LINK=${GLPI_LINK%/}; RELEASES_DIR=${RELEASES_DIR%/}; CONFIG_DIR=${CONFIG_DIR%/}
+    VAR_DIR=${VAR_DIR%/}; MARKETPLACE_DIR=${MARKETPLACE_DIR%/}; GLPI_LOG_DIR=${GLPI_LOG_DIR%/}
+    BACKUP_DIR=${BACKUP_DIR%/}
+    [[ -n $MAJOR_STATE ]] || MAJOR_STATE="$BACKUP_DIR/.reported-major"
+    [[ $HEALTH_URL == - ]] && HEALTH_MODE=off
+    return 0
+}
+
+# =============================================================== helpers
+
+console() {                           # console <release dir> <args...>
+    local dir=$1; shift
+    (cd "$dir" && sudo -u "$WEB_USER" php bin/console --no-interaction "$@")
+}
+
+switch_link() {                       # switch_link <target dir>, atomic via rename()
+    local target=$1 tmp="${GLPI_LINK}.tmp.$$"
+    ln -sfn "$target" "$tmp"
+    mv -T "$tmp" "$GLPI_LINK"
+}
+
+reload_web() {
+    if [[ -n $WEB_SERVICE ]] && systemctl is-active --quiet "$WEB_SERVICE"; then
+        systemctl reload "$WEB_SERVICE"
+        ok '%s reloaded (opcache renewed)' "$WEB_SERVICE"
+    fi
+}
+
+write_version_file() { [[ -n $VERSION_FILE ]] && printf '%s\n' "$1" > "$VERSION_FILE"; return 0; }
+
+publish() {                           # publish <version> <ok|failed>
+    [[ -n $PUBLISH_FILE ]] || return 0
+    local tmp="${PUBLISH_FILE}.tmp.$$"
+    { printf 'format=%s\nversion=%s\nstatus=%s\ndate=%s\nhost=%s\nscript=glpictl %s\n' \
+        "$STATUS_FORMAT" "$1" "$2" "$(date +%FT%T%z)" "$(hostname -f 2>/dev/null || hostname)" \
+        "$GLPICTL_VERSION" > "$tmp" \
+      && chmod 644 "$tmp" && mv -f "$tmp" "$PUBLISH_FILE"; } || true
+}
+
+write_downstream() {                  # write_downstream <release dir>
+    install -d "$1/inc"
+    cat > "$1/inc/downstream.php" <<EOF
+<?php
+// Written by glpictl - points GLPI to its configuration outside the release.
+define('GLPI_CONFIG_DIR', '${CONFIG_DIR}');
+
+if (file_exists(GLPI_CONFIG_DIR . '/local_define.php')) {
+    require_once GLPI_CONFIG_DIR . '/local_define.php';
+}
+EOF
+}
+
+glpi_tree_version() {                 # glpi_tree_version <release dir> -> X.Y.Z or empty
+    local out
+    out=$(console "$1" --version 2>/dev/null || true)
+    [[ $out =~ ([0-9]+\.[0-9]+\.[0-9]+) ]] && printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+}
+
+# Directories GLPI currently uses, as GLPI itself would resolve them.
+# Output: config var log marketplace cache (one per line).
+glpi_current_dirs() {                 # glpi_current_dirs <release dir>
+    # shellcheck disable=SC2016   # PHP code, $ is PHP's
+    php -d error_reporting=0 -d display_errors=0 -r '
+        $root = rtrim($argv[1], "/");
+        define("GLPI_ROOT", $root);
+        if (is_file("$root/inc/downstream.php")) { include "$root/inc/downstream.php"; }
+        $cfg = defined("GLPI_CONFIG_DIR") ? GLPI_CONFIG_DIR : "$root/config";
+        if (is_file("$cfg/local_define.php")) { include_once "$cfg/local_define.php"; }
+        $var = defined("GLPI_VAR_DIR") ? GLPI_VAR_DIR : "$root/files";
+        $log = defined("GLPI_LOG_DIR") ? GLPI_LOG_DIR : "$var/_log";
+        $mkt = defined("GLPI_MARKETPLACE_DIR") ? GLPI_MARKETPLACE_DIR : "$root/marketplace";
+        $cch = defined("GLPI_CACHE_DIR") ? GLPI_CACHE_DIR : "$var/_cache";
+        foreach ([$cfg, $var, $log, $mkt, $cch] as $d) { echo rtrim($d, "/"), "\n"; }
+    ' -- "$1"
+}
+
+dir_has_content() { [[ -d $1 ]] && [[ -n $(ls -A -- "$1" 2>/dev/null) ]]; }
+
+# =============================================================== usage
+
+usage() {
+    cat <<EOF
+$(_t 'glpictl %s - keep a self-hosted GLPI up to date, safely.' "$GLPICTL_VERSION")
+
+$(_t 'Usage:') ${0##*/} [-c FILE] <command> [options]
+
+$(_t 'Commands:')
+  upgrade         $(_t 'Upgrade to the newest release of the installed major version')
+  check           $(_t 'Only compare versions, change nothing (same as upgrade --check)')
+  rollback        $(_t 'Switch back to the previous release (files only, not the database)')
+  migrate         $(_t 'Move an existing installation to the layout glpictl expects')
+  version         $(_t 'Print the glpictl version')
+  help            $(_t 'Show this help')
+
+$(_t 'Options for upgrade:')
+  --check         $(_t 'Only compare versions, change nothing')
+  --cron          $(_t 'Unattended and silent when there is nothing to do')
+  -y, --yes       $(_t 'Unattended, but verbose')
+  --allow-major   $(_t 'Allow an upgrade to a new major version')
+  --publish FILE  $(_t 'Staging system: write the result of each run to FILE (serve it via HTTP)')
+  --follow URL    $(_t 'Production system: only upgrade to the version the staging system reports as ok')
+  --no-verify     $(_t 'Do not check the SHA-256 digest of the release tarball')
+
+$(_t 'Options for migrate:')
+  --dry-run       $(_t 'Show what would be done, change nothing')
+  -y, --yes       $(_t 'Do not ask for confirmation')
+
+$(_t 'Global options:')
+  -c, --config FILE   $(_t 'Configuration file (default: %s)' "$DEFAULT_CONFIG")
+  -h, --help          $(_t 'Show this help')
+  -V, --version       $(_t 'Print the version')
+
+$(_t 'Exit codes: 0 ok or up to date, 1 error, 2 usage error, 3 new major version available.')
+EOF
+}
+
+# =============================================================== arguments
+
+COMMAND=""
+CONFIG_FILE=${GLPICTL_CONFIG:-}
+ASSUME_YES=0; CRON_MODE=0; ALLOW_MAJOR=0; CHECK_ONLY=0; DRY_RUN=0; NO_VERIFY=0
+OPT_PUBLISH=""; OPT_FOLLOW=""
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -c|--config)   CONFIG_FILE=${2:-}; [[ -n $CONFIG_FILE ]] || usage_error '%s needs a file.' "$1"; shift ;;
+            -h|--help|help) COMMAND=help ;;
+            -V|--version|version) COMMAND=version ;;
+            upgrade|check|rollback|migrate)
+                [[ -z $COMMAND ]] || usage_error 'Only one command allowed.'
+                COMMAND=$1 ;;
+            # Options of upgrade_glpi.sh without a command imply "upgrade".
+            --rollback)    COMMAND=${COMMAND:-rollback} ;;
+            --check)       CHECK_ONLY=1 ;;
+            --cron)        CRON_MODE=1; ASSUME_YES=1 ;;
+            -y|--yes)      ASSUME_YES=1 ;;
+            --allow-major) ALLOW_MAJOR=1 ;;
+            --no-verify)   NO_VERIFY=1 ;;
+            --dry-run)     DRY_RUN=1 ;;
+            --publish)     OPT_PUBLISH=${2:-}; [[ -n $OPT_PUBLISH ]] || usage_error '%s needs a file.' "$1"; shift ;;
+            --follow)      OPT_FOLLOW=${2:-};  [[ -n $OPT_FOLLOW  ]] || usage_error '%s needs a URL.' "$1"; shift ;;
+            *)             usage_error 'Unknown argument: %s' "$1" ;;
+        esac
+        shift
+    done
+    [[ -n $COMMAND ]] || COMMAND=upgrade
+    [[ $COMMAND == check ]] && { COMMAND=upgrade; CHECK_ONLY=1; }
+    if [[ $DRY_RUN -eq 1 && $COMMAND != migrate ]]; then usage_error '--dry-run only applies to migrate.'; fi
+    if [[ $COMMAND != upgrade ]] && [[ $CHECK_ONLY -eq 1 || $ALLOW_MAJOR -eq 1 || $NO_VERIFY -eq 1 || -n $OPT_PUBLISH || -n $OPT_FOLLOW ]]; then
+        usage_error 'These options only apply to upgrade.'
+    fi
+    return 0
+}
+
+# =============================================================== upgrade
+
+STAGE=prepare                         # prepare | switched | migrated
+NEW_REL=""; CUR_REL=""; DB_DUMP=""; MYCNF=""; DOWNLOAD=""
+CRON_STOPPED=0; HEALTH_METHOD=remote; GLPI_REMOTE_VER=""; FAIL_MARK=""
+MYSQL=()
+
+cleanup() {
+    [[ -n $MYCNF && -f $MYCNF ]] && shred -u "$MYCNF" 2>/dev/null
+    [[ -n $DOWNLOAD && -f $DOWNLOAD ]] && rm -f "$DOWNLOAD"
+    return 0
+}
+
+restart_cron() { [[ $CRON_STOPPED -eq 1 ]] && systemctl start "$CRON_UNIT"; return 0; }
+
+on_upgrade_error() {
+    local rc=$? line=$1
+    _emit 2 "${RED}$(_t 'Aborted at line %s (exit %s).' "$line" "$rc")${NC}"
+    case $STAGE in
+        prepare)
+            warn 'Production unchanged. Leftovers in %s can be deleted.' "${NEW_REL:--}" ;;
+        switched)
+            warn 'Switching %s back to %s' "$GLPI_LINK" "$CUR_REL"
+            switch_link "$CUR_REL" && ok 'rolled back, the database was still unchanged'
+            console "$GLPI_LINK" maintenance:disable >/dev/null 2>&1 || true ;;
+        migrated)
+            touch "$FAIL_MARK" 2>/dev/null || true
+            publish "${GLPI_REMOTE_VER:-unknown}" failed
+            warn 'The schema update already ran. NO automatic rollback:'
+            warn 'old code on the new schema would not work. Maintenance mode stays on.'
+            warn 'Either fix forward, or go back completely: restore the database'
+            warn 'from %s, then run: %s rollback' "$DB_DUMP" "${0##*/}" ;;
+    esac
+    restart_cron
+    exit "$rc"
+}
+
+db_open() {
+    local dbhost dbuser dbpass dbname esc
+    local dbconf="$CONFIG_DIR/config_db.php"
+    [[ -r $dbconf ]] || die '%s is not readable.' "$dbconf"
+    # class DB extends DBmysql -> a stub is required, otherwise require fails.
+    # The password is stored rawurlencoded in config_db.php.
+    local -a cfg
+    # shellcheck disable=SC2016   # PHP code, $ is PHP's
+    mapfile -d '' -t cfg < <(php -r '
+        class DBmysql {}
+        require $argv[1];
+        $p = (new ReflectionClass("DB"))->getDefaultProperties();
+        foreach (["dbhost", "dbuser", "dbpassword", "dbdefault"] as $k) {
+            $v = (string)($p[$k] ?? "");
+            if ($k === "dbpassword") { $v = rawurldecode($v); }
+            echo $v, "\0";
+        }
+    ' -- "$dbconf") || die 'Could not evaluate %s.' "$dbconf"
+    dbhost=${cfg[0]-}; dbuser=${cfg[1]-}; dbpass=${cfg[2]-}; dbname=${cfg[3]-}
+    [[ -n $dbuser && -n $dbname ]] || die 'Incomplete credentials in %s.' "$dbconf"
+
+    # dbhost may be 'host', 'host:port' or 'host:/path/to/socket'.
+    local socket="" port=""
+    case $dbhost in
+        *:/*)     socket=${dbhost#*:}; dbhost=${dbhost%%:*} ;;
+        *:[0-9]*) port=${dbhost##*:};  dbhost=${dbhost%%:*} ;;
+    esac
+
+    MYCNF=$(mktemp -t glpictl.XXXXXX); chmod 600 "$MYCNF"
+    esc=${dbpass//\\/\\\\}; esc=${esc//\"/\\\"}
+    {
+        printf '[client]\nuser="%s"\npassword="%s"\nhost="%s"\n' "$dbuser" "$esc" "$dbhost"
+        [[ -n $port   ]] && printf 'port=%s\n' "$port"
+        [[ -n $socket ]] && printf 'socket="%s"\n' "$socket"
+        true
+    } > "$MYCNF"
+    unset dbpass esc
+    DBNAME=$dbname
+    MYSQL=(mysql --defaults-extra-file="$MYCNF" "$DBNAME")
+}
+
+db_value() { "${MYSQL[@]}" -N -s -e "$1"; }
+
+detect_health_url() {                 # -> URL on stdout, or return 1
+    local base
+    base=$(db_value "SELECT value FROM glpi_configs WHERE context='core' AND name='url_base' LIMIT 1;" 2>/dev/null || true)
+    base=${base%/}
+    [[ $base == http://* || $base == https://* ]] || return 1
+    printf '%s/\n' "$base"
+}
+
+url_parts() {                         # url_parts <url> -> "host path hostonly port"
+    local url=$1 rest host path hostonly port
+    rest=${url#*://}; host=${rest%%/*}; path=${rest#"$host"}
+    [[ -n $path ]] || path=/
+    hostonly=${host%%:*}
+    if   [[ $host == *:* ]];       then port=${host##*:}
+    elif [[ $url == https://* ]];  then port=443
+    else                                port=80
+    fi
+    printf '%s %s %s %s\n' "$host" "$path" "$hostonly" "$port"
+}
+
+probe_once() {                        # probe_once <method> <url> -> HTTP code
+    local m=$1 url=$2 host path hostonly port code=""
+    read -r host path hostonly port <<<"$(url_parts "$url")"
+    # --noproxy for local methods: with http(s)_proxy set, curl would send
+    # 127.0.0.1 through the proxy and ignore --resolve.
+    case $m in
+        resolve)
+            # Same URL, connection forced to 127.0.0.1; scheme and SNI stay.
+            # -k because a local chain (internal CA) need not be trusted here;
+            # we test that the application answers, not the certificate.
+            code=$(curl -sSk --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 20 \
+                   --resolve "${hostonly}:${port}:127.0.0.1" "$url" 2>/dev/null) || true ;;
+        hostheader)
+            code=$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 20 \
+                   -H "Host: $host" "http://127.0.0.1${path}" 2>/dev/null) || true ;;
+        remote)
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$url" 2>/dev/null) || true ;;
+    esac
+    printf '%s\n' "${code:-000}"
+}
+
+health_ok() { [[ $1 =~ ^(200|301|302)$ ]]; }
+
+web_php_check() {
+    local cli web="" kind=""
+    cli=$(php -r 'echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION;')
+    if [[ $WEB_SERVICE =~ ^php([0-9]+\.[0-9]+)-fpm ]]; then
+        web=${BASH_REMATCH[1]}; kind=PHP-FPM
+    elif [[ -d /etc/apache2/mods-enabled ]]; then
+        web=$(find /etc/apache2/mods-enabled -maxdepth 1 -name 'php*.load' -printf '%f\n' 2>/dev/null \
+              | sed -n 's/^php\([0-9.]*\)\.load$/\1/p' | head -1)
+        [[ -n $web ]] && kind=mod_php
+    fi
+    if [[ -z $web ]]; then
+        ok 'PHP %s (CLI)' "$cli"
+        return 0
+    fi
+    if [[ $web == "$cli" ]]; then
+        ok 'PHP %s in CLI and web server (%s)' "$cli" "$kind"
+    else
+        warn 'PHP versions differ: CLI %s, web server (%s) %s.' "$cli" "$kind" "$web"
+        warn 'The requirements check below only covers the CLI.'
+    fi
+    warn 'CLI and web server use separate php.ini files. After the upgrade, check'
+    warn 'Setup > General > System in GLPI (memory_limit and extensions apply separately).'
+}
+
+pick_release() {                      # pick_release <major|any> -> "version<TAB>url<TAB>digest"
+    local want=$1 line ver
+    for line in "${REL_LIST[@]}"; do
+        ver=${line%%$'\t'*}
+        [[ $ver =~ ^[0-9]+(\.[0-9]+)*$ ]] || continue
+        if [[ $want == any || ${ver%%.*} == "$want" ]]; then
+            printf '%s\n' "$line"; return 0
+        fi
+    done
+    return 1
+}
+
+cmd_upgrade() {
+    local PRESERVE=(config files plugins marketplace)
+    FAIL_MARK="$BACKUP_DIR/.last-upgrade-failed"
+    [[ -n $OPT_PUBLISH ]] && PUBLISH_FILE=$OPT_PUBLISH
+    [[ -n $OPT_FOLLOW  ]] && FOLLOW_URL=$OPT_FOLLOW
+    [[ $NO_VERIFY -eq 1 ]] && VERIFY_DIGEST=no
+
+    local cmd
+    for cmd in php wget tar jq rsync mysql mysqldump curl sha256sum sudo; do
+        command -v "$cmd" >/dev/null || die 'Required program missing: %s' "$cmd"
+    done
+    [[ -L $GLPI_LINK ]] || die '%s is not a symlink. Run "%s migrate" first.' "$GLPI_LINK" "${0##*/}"
+    CUR_REL=$(readlink -f "$GLPI_LINK")
+    [[ -d $CUR_REL ]] || die 'Symlink target %s does not exist.' "$CUR_REL"
+    mkdir -p "$BACKUP_DIR" "$RELEASES_DIR"
+    db_open
+
+    # ------------------------------------------------------------ versions
+    local releases_json
+    releases_json=$(wget -qO- --tries=3 --timeout=30 \
+        --header='Accept: application/vnd.github+json' "$GITHUB_API") \
+        || die 'GitHub API not reachable.'
+
+    # All published releases with a tarball, newest first. /releases/latest
+    # is NOT suitable: it returns the newest release across all branches, so
+    # an installation that stays on an older major would never see a patch.
+    mapfile -t REL_LIST < <(jq -r '
+        .[]
+        | select(.draft == false and .prerelease == false)
+        | . as $r
+        | ($r.assets[]? | select(.name | test("^glpi-[0-9][^/]*\\.tgz$"))) as $a
+        | "\($r.tag_name | ltrimstr("v"))\t\($a.browser_download_url)\t\($a.digest // "")"
+    ' <<<"$releases_json" | sort -t$'\t' -k1,1 -Vr)
+    [[ ${#REL_LIST[@]} -gt 0 ]] || die 'No usable releases found.'
+
+    # context='core' matters: plugins store a 'version' in glpi_configs too.
+    local local_ver
+    local_ver=$(db_value "SELECT value FROM glpi_configs WHERE context='core' AND name='version' LIMIT 1;") \
+        || die 'Database query failed.'
+    [[ -n $local_ver ]] || die 'Installed version is empty.'
+    write_version_file "$local_ver"
+    local local_major=${local_ver%%.*}
+
+    local same_line any_line any_ver major_note="" target_line
+    same_line=$(pick_release "$local_major" || true)
+    any_line=$(pick_release any || true)
+    any_ver=${any_line%%$'\t'*}
+    if [[ -n $any_ver && ${any_ver%%.*} -gt $local_major ]]; then
+        major_note=$(_t 'New major version available: GLPI %s (installed %s).' "$any_ver" "$local_ver")
+    fi
+    if [[ $ALLOW_MAJOR -eq 1 ]]; then target_line=$any_line; else target_line=$same_line; fi
+
+    # ------------------------------------------------------------ follow
+    if [[ -n $FOLLOW_URL ]]; then
+        local peer peer_ver peer_status peer_date peer_format peer_newer=0 line
+        peer=$(curl -fsS --max-time 20 "$FOLLOW_URL" 2>&1) \
+            || die 'Staging system not reachable (%s): %s - upgrade blocked.' "$FOLLOW_URL" "$peer"
+        peer_format=$(sed -n 's/^format=//p' <<<"$peer" | head -1)
+        peer_ver=$(sed -n 's/^version=//p' <<<"$peer" | head -1)
+        peer_status=$(sed -n 's/^status=//p' <<<"$peer" | head -1)
+        peer_date=$(sed -n 's/^date=//p' <<<"$peer" | head -1)
+        # No format line = status file from upgrade_glpi.sh, same as format 1.
+        [[ ${peer_format:-1} =~ ^[0-9]+$ ]] \
+            || die 'Staging system reports an invalid status format - upgrade blocked.'
+        [[ ${peer_format:-1} -le $STATUS_FORMAT ]] \
+            || die 'Staging system uses status format %s, this glpictl knows %s. Update glpictl first.' "$peer_format" "$STATUS_FORMAT"
+        [[ $peer_ver =~ ^[0-9]+(\.[0-9]+)*$ ]] \
+            || die 'Staging system reports no valid version (%s) - upgrade blocked.' "$FOLLOW_URL"
+        [[ $peer_status == ok ]] \
+            || die 'Staging system reports "%s" for %s (%s) - upgrade blocked.' "$peer_status" "$peer_ver" "$peer_date"
+
+        if [[ $peer_ver != "$local_ver" && \
+              $(printf '%s\n%s\n' "$local_ver" "$peer_ver" | sort -V | tail -1) == "$peer_ver" ]]; then
+            peer_newer=1
+        fi
+        if [[ $peer_newer -eq 1 && ${peer_ver%%.*} != "$local_major" && $ALLOW_MAJOR -eq 0 ]]; then
+            peer_newer=0                  # a new major only with --allow-major
+        fi
+        if [[ $peer_newer -eq 0 ]]; then
+            logq 'GLPI %s, staging system %s (%s) - nothing approved' "$local_ver" "$peer_ver" "$peer_status"
+            [[ $CRON_MODE -eq 1 ]] || log 'Staging system reports %s, installed %s - nothing approved.' "$peer_ver" "$local_ver"
+            return 0
+        fi
+        target_line=""
+        for line in "${REL_LIST[@]}"; do
+            [[ ${line%%$'\t'*} == "$peer_ver" ]] && { target_line=$line; break; }
+        done
+        [[ -n $target_line ]] || die 'Approved version %s not found among the releases.' "$peer_ver"
+        log 'Staging system upgraded to %s on %s - approved.' "$peer_ver" "$peer_date"
+    fi
+    [[ -n $target_line ]] || die 'No release found for major version %s.' "$local_major"
+
+    local glpi_url glpi_digest rest
+    GLPI_REMOTE_VER=${target_line%%$'\t'*}
+    rest=${target_line#*$'\t'}
+    glpi_url=${rest%%$'\t'*}
+    glpi_digest=${rest#*$'\t'}
+    [[ $glpi_url == https://github.com/glpi-project/* ]] || die 'Implausible download URL: %s' "$glpi_url"
+
+    # ------------------------------------------------------------ up to date?
+    if [[ $GLPI_REMOTE_VER == "$local_ver" ]]; then
+        if [[ -e $FAIL_MARK ]]; then publish "$local_ver" failed; else publish "$local_ver" ok; fi
+        # Report a new major only once per version, or cron mails it daily.
+        if [[ -n $major_note ]] && [[ "$(cat "$MAJOR_STATE" 2>/dev/null || true)" != "$any_ver" ]]; then
+            warn '%s' "$major_note"
+            warn 'It is not installed automatically. Check the release notes and plugin'
+            warn 'compatibility, then run: %s upgrade --allow-major' "${0##*/}"
+            printf '%s\n' "$any_ver" > "$MAJOR_STATE" 2>/dev/null || true
+            exit 3
+        fi
+        if [[ $CRON_MODE -eq 0 ]]; then
+            log 'GLPI installed: %s' "$local_ver"
+            log 'GLPI available: %s (branch %s.x)' "$GLPI_REMOTE_VER" "$local_major"
+            [[ -n $major_note ]] && warn '%s' "$major_note"
+            good 'GLPI is up to date.'
+        else
+            logq 'GLPI up to date (%s)' "$local_ver"
+        fi
+        return 0
+    fi
+
+    log '== START == (glpictl %s)' "$GLPICTL_VERSION"
+    log 'GLPI installed: %s' "$local_ver"
+    log 'GLPI available: %s (branch %s.x)' "$GLPI_REMOTE_VER" "$local_major"
+
+    [[ $(printf '%s\n%s\n' "$local_ver" "$GLPI_REMOTE_VER" | sort -V | tail -1) == "$GLPI_REMOTE_VER" ]] \
+        || die 'Available version (%s) is older than the installed one (%s).' "$GLPI_REMOTE_VER" "$local_ver"
+    [[ -n $major_note ]] && warn '%s' "$major_note"
+
+    if [[ $CHECK_ONLY -eq 1 ]]; then warn 'Upgrade available (--check, nothing changed).'; return 0; fi
+    if [[ $VERIFY_DIGEST == yes && ! $glpi_digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        die 'GitHub publishes no SHA-256 digest for %s. Use --no-verify to upgrade anyway.' "$GLPI_REMOTE_VER"
+    fi
+    if [[ $ASSUME_YES -eq 0 ]]; then
+        confirm 'Upgrade to %s now?' "$GLPI_REMOTE_VER" || { log 'Upgrade not performed.'; return 0; }
+    fi
+
+    local num; num=$(date +%Y%m%d%H%M%S)
+    NEW_REL="$RELEASES_DIR/glpi-${GLPI_REMOTE_VER}-${num}"
+    DB_DUMP="$BACKUP_DIR/glpi-db-${local_ver}-${num}.sql.gz"
+    trap 'on_upgrade_error $LINENO' ERR
+
+    # ------------------------------------------------------------ preflight
+    log '== Preflight =='
+
+    local free_mb need_mb
+    free_mb=$(df -Pm "$RELEASES_DIR" | awk 'NR==2{print $4}')
+    need_mb=$(( $(du -sm "$CUR_REL" | cut -f1) * 2 + 512 ))
+    [[ $free_mb -ge $MIN_FREE_MB && $free_mb -ge $need_mb ]] \
+        || die 'Not enough space in %s: %s MB free, about %s MB needed.' "$RELEASES_DIR" "$free_mb" "$need_mb"
+    ok 'Disk space: %s MB free' "$free_mb"
+
+    web_php_check
+
+    # GLPI's cron runs as "bin/console cron" or "front/cron.php" (often every
+    # minute from the web user's crontab). A run takes seconds, so wait a bit.
+    local cron_re='bin/console.*[[:space:]](glpi:)?cron|front/cron\.php' _
+    for _ in $(seq 1 12); do
+        pgrep -f "$cron_re" >/dev/null 2>&1 || break
+        sleep 5
+    done
+    pgrep -f "$cron_re" >/dev/null 2>&1 && die 'GLPI cron has been running for over a minute - try again later.'
+    ok 'GLPI cron not running'
+
+    if [[ -n $CRON_UNIT ]] && systemctl is-active --quiet "$CRON_UNIT"; then
+        systemctl stop "$CRON_UNIT"; CRON_STOPPED=1
+        ok '%s paused' "$CRON_UNIT"
+    fi
+
+    if [[ $HEALTH_MODE != off && -z $HEALTH_URL ]]; then
+        if HEALTH_URL=$(detect_health_url); then
+            ok 'Health check URL from glpi_configs.url_base: %s' "$HEALTH_URL"
+        else
+            HEALTH_MODE=off
+            warn 'Cannot determine url_base - skipping the health check.'
+            warn 'Set the application URL in GLPI under Setup > General.'
+        fi
+    fi
+    if [[ $HEALTH_MODE != off ]]; then
+        # Pick the method once, before the upgrade. A method is only useful
+        # afterwards if it already gets a valid answer now.
+        local -a methods; local m pre_code=000
+        case $HEALTH_MODE in
+            auto)   methods=(resolve hostheader remote) ;;
+            local)  methods=(resolve hostheader) ;;
+            remote) methods=(remote) ;;
+        esac
+        for m in "${methods[@]}"; do
+            pre_code=$(probe_once "$m" "$HEALTH_URL")
+            if health_ok "$pre_code"; then HEALTH_METHOD=$m; break; fi
+        done
+        if health_ok "$pre_code"; then
+            ok 'Health check via "%s", status before: HTTP %s' "$HEALTH_METHOD" "$pre_code"
+        else
+            HEALTH_MODE=off
+            warn 'No method gets a valid answer before the upgrade (last: HTTP %s).' "$pre_code"
+            warn 'Skipping the health check. Check by hand afterwards: %s' "$HEALTH_URL"
+        fi
+    fi
+
+    # ------------------------------------------------------------ backup
+    log '== Backup =='
+    mysqldump --defaults-extra-file="$MYCNF" \
+        --single-transaction --quick --routines --events --default-character-set=utf8mb4 \
+        "$DBNAME" | gzip -c > "$DB_DUMP"
+    [[ -s $DB_DUMP ]] || die 'Database dump is empty.'
+    chmod 600 "$DB_DUMP"
+    gzip -t "$DB_DUMP" || die 'Database dump is corrupt.'
+    ok 'Database saved and verified: %s (%s)' "$DB_DUMP" "$(du -h "$DB_DUMP" | cut -f1)"
+
+    tar czf "$BACKUP_DIR/glpi-config-${num}.tar.gz" -C "$(dirname "$CONFIG_DIR")" "$(basename "$CONFIG_DIR")"
+    chmod 600 "$BACKUP_DIR/glpi-config-${num}.tar.gz"
+    ok 'Configuration saved'
+
+    # ------------------------------------------------------------ build release
+    log '== Preparing release %s ==' "$GLPI_REMOTE_VER"
+    DOWNLOAD=$(mktemp -p "$RELEASES_DIR" .download.XXXXXX)
+    wget -qO "$DOWNLOAD" --tries=3 --timeout=60 "$glpi_url"
+    if [[ $VERIFY_DIGEST == yes ]]; then
+        local sum; sum=$(sha256sum "$DOWNLOAD" | cut -d' ' -f1)
+        [[ "sha256:$sum" == "$glpi_digest" ]] \
+            || die 'SHA-256 mismatch for %s: expected %s, got sha256:%s.' "$glpi_url" "$glpi_digest" "$sum"
+        ok 'SHA-256 verified'
+    else
+        warn 'SHA-256 check disabled.'
+    fi
+    mkdir -p "$NEW_REL"
+    tar xzf "$DOWNLOAD" --strip-components 1 -C "$NEW_REL"
+    rm -f "$DOWNLOAD"; DOWNLOAD=""
+    [[ -f $NEW_REL/bin/console ]] || die 'The unpacked archive does not look like GLPI.'
+    ok 'unpacked to %s' "$NEW_REL"
+
+    write_downstream "$NEW_REL"
+    ok 'downstream.php written'
+
+    local d
+    for d in "${PRESERVE[@]}"; do
+        if dir_has_content "$CUR_REL/$d"; then
+            rsync -a --delete "$CUR_REL/$d/" "$NEW_REL/$d/"
+            ok '%s/ carried over (%s entries)' "$d" "$(find "$NEW_REL/$d" -mindepth 1 -maxdepth 1 | wc -l)"
+        fi
+    done
+
+    chown -R root:root "$NEW_REL"
+    for d in files config plugins marketplace; do
+        [[ -d $NEW_REL/$d ]] && chown -R "$WEB_USER:$WEB_GROUP" "$NEW_REL/$d"
+    done
+    ok 'Permissions set'
+
+    # Check the NEW release's requirements against this system before switching.
+    local req_out=""
+    if req_out=$(console "$NEW_REL" system:check_requirements 2>&1); then
+        ok 'System requirements met'
+    else
+        warn 'The requirements check reports problems:'
+        printf '%s\n' "$req_out" | tail -20 | tee -a "$LOG_FILE"
+        [[ $ASSUME_YES -eq 0 ]] || die 'Unattended run stops on unclear system requirements.'
+        confirm 'Continue anyway?' || die 'Cancelled by user.'
+    fi
+
+    # ------------------------------------------------------------ switch
+    log '== Switching =='
+    console "$GLPI_LINK" maintenance:enable >/dev/null || warn 'Could not enable maintenance mode - continuing.'
+    ok 'Maintenance mode on'
+
+    switch_link "$NEW_REL"
+    STAGE=switched
+    ok '%s -> %s (atomic)' "$GLPI_LINK" "$NEW_REL"
+
+    console "$GLPI_LINK" database:update
+    STAGE=migrated
+    ok 'Schema updated'
+
+    rm -f "$GLPI_LINK/install/install.php"
+    ok 'install/install.php removed'
+
+    # GLPI_CACHE_DIR lives outside the release and survives the switch, so
+    # the old version's cache must be dropped.
+    console "$GLPI_LINK" cache:clear >/dev/null || warn 'cache:clear failed - empty the cache directory by hand.'
+    ok 'Cache cleared'
+
+    console "$GLPI_LINK" plugin:resume_execution >/dev/null \
+        || warn 'plugin:resume_execution failed - resume plugins under Setup > Plugins!'
+    ok 'Plugin execution resumed'
+
+    console "$GLPI_LINK" maintenance:disable >/dev/null \
+        || warn 'Could not disable maintenance mode - please check by hand!'
+    ok 'Maintenance mode off'
+
+    reload_web
+    restart_cron
+    trap - ERR
+
+    # ------------------------------------------------------------ health check
+    if [[ $HEALTH_MODE != off ]]; then
+        log '== Health check (%s) ==' "$HEALTH_METHOD"
+        local code=000
+        for _ in 1 2 3 4 5; do
+            code=$(probe_once "$HEALTH_METHOD" "$HEALTH_URL")
+            health_ok "$code" && break
+            sleep 3
+        done
+        if health_ok "$code"; then
+            ok 'HTTP %s' "$code"
+        else
+            warn 'Health check failed (HTTP %s).' "$code"
+            warn 'No automatic rollback: the schema is already at %s,' "$GLPI_REMOTE_VER"
+            warn 'old code would not work on it. Check the logs in %s.' "$GLPI_LOG_DIR"
+            warn 'Complete way back: restore the database from %s, then: %s rollback' "$DB_DUMP" "${0##*/}"
+            touch "$FAIL_MARK" 2>/dev/null || true
+            publish "$GLPI_REMOTE_VER" failed
+            exit 1
+        fi
+    fi
+
+    # ------------------------------------------------------------ afterwards
+    local ver_now suspended exec_mode t
+    ver_now=$(db_value "SELECT value FROM glpi_configs WHERE context='core' AND name='version' LIMIT 1;")
+    log 'Version according to the database: %s' "$ver_now"
+    write_version_file "$ver_now"
+    rm -f "$FAIL_MARK"
+    publish "$ver_now" ok
+
+    suspended=$(db_value "SELECT GROUP_CONCAT(name) FROM glpi_plugins WHERE state NOT IN (1,4);" 2>/dev/null || true)
+    if [[ -n $suspended && $suspended != NULL ]]; then
+        warn 'Plugins not active after the upgrade: %s' "$suspended"
+        warn 'Since GLPI 11, plugins are suspended when the version changes -'
+        warn 'please check and re-enable them under Setup > Plugins.'
+    fi
+    exec_mode=$(db_value "SELECT value FROM glpi_configs WHERE context='core' AND name='plugins_execution_mode';" 2>/dev/null || true)
+    [[ $exec_mode == on ]] || warn 'Plugin execution is "%s" - please resume it!' "$exec_mode"
+
+    log 'Removing old releases (keeping %s) ...' "$KEEP_RELEASES"
+    while IFS= read -r t; do
+        [[ -n $t && $t != "$NEW_REL" ]] || continue
+        rm -rf -- "$t" && log '  removed: %s' "$t"
+    done < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
+             | sort -rn | tail -n +$((KEEP_RELEASES + 1)) | cut -d' ' -f2- || true)
+    find "$BACKUP_DIR" -name 'glpi-db-*.sql.gz'     -mtime +"$KEEP_BACKUP_DAYS" -delete
+    find "$BACKUP_DIR" -name 'glpi-config-*.tar.gz' -mtime +"$KEEP_BACKUP_DAYS" -delete
+
+    log '== END - upgraded to %s ==' "$GLPI_REMOTE_VER"
+}
+
+# =============================================================== rollback
+
+cmd_rollback() {
+    [[ -L $GLPI_LINK ]] || die '%s is not a symlink - nothing to roll back.' "$GLPI_LINK"
+    local cur prev
+    cur=$(readlink -f "$GLPI_LINK")
+    prev=$(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d ! -path "$cur" \
+           -printf '%T@ %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
+    [[ -n $prev ]] || die 'No previous release found.'
+    warn 'Activating %s again (currently: %s).' "$prev" "$cur"
+    warn 'CAUTION: only sensible if the schema was NOT migrated yet,'
+    warn 'or after the database has been restored from a dump.'
+    if [[ $ASSUME_YES -eq 0 ]]; then confirm 'Continue?' || return 0; fi
+    switch_link "$prev"
+    reload_web
+    ok 'Rolled back to %s' "$prev"
+}
+
+# =============================================================== migrate
+
+run() {                               # run <command...> - honours --dry-run
+    if [[ $DRY_RUN -eq 1 ]]; then
+        printf '    [dry-run] %s\n' "$(printf '%q ' "$@")"
+    else
+        "$@"
+    fi
+}
+
+move_dir_content() {                  # move_dir_content <from> <to>
+    local from=$1 to=$2
+    run install -d -o "$WEB_USER" -g "$WEB_GROUP" "$to"
+    if dir_has_content "$from"; then
+        run find "$from" -mindepth 1 -maxdepth 1 -exec mv -t "$to" -- {} +
+    fi
+    run chown -R "$WEB_USER:$WEB_GROUP" "$to"
+}
+
+set_define() {                        # set_define <php file> <CONSTANT> <value> [file to inspect]
+    local file=$1 name=$2 value=$3 probe=${4:-$1}
+    if grep -qE "define\([[:space:]]*['\"]${name}['\"]" "$probe" 2>/dev/null; then
+        run sed -i -E "s#(define\([[:space:]]*['\"]${name}['\"][[:space:]]*,[[:space:]]*)[^)]*\)#\1'${value}')#" "$file"
+    else
+        if [[ $DRY_RUN -eq 1 ]]; then
+            printf "    [dry-run] append to %s: define('%s', '%s');\n" "$file" "$name" "$value"
+        else
+            printf "define('%s', '%s');\n" "$name" "$value" >> "$file"
+        fi
+    fi
+}
+
+cmd_migrate() {
+    local cmd
+    for cmd in php sudo tar find; do
+        command -v "$cmd" >/dev/null || die 'Required program missing: %s' "$cmd"
+    done
+    [[ -e $GLPI_LINK ]] || die '%s does not exist. Set GLPI_LINK in %s.' "$GLPI_LINK" "${CONFIG_FILE:-$DEFAULT_CONFIG}"
+
+    local root need_link=0
+    if [[ -L $GLPI_LINK ]]; then root=$(readlink -f "$GLPI_LINK")
+    else root=$GLPI_LINK; need_link=1
+    fi
+    [[ -f $root/bin/console ]] || die '%s does not look like a GLPI installation.' "$root"
+
+    local cur_cfg cur_var cur_log cur_mkt cur_cache
+    { read -r cur_cfg; read -r cur_var; read -r cur_log; read -r cur_mkt; read -r cur_cache; } < <(glpi_current_dirs "$root") \
+        || die 'Could not determine the directories GLPI uses.'
+    [[ -n $cur_cfg && -n $cur_var && -n $cur_log && -n $cur_mkt ]] \
+        || die 'Could not determine the directories GLPI uses.'
+
+    log '== Current layout =='
+    log '  installation:   %s%s' "$root" "$([[ $need_link -eq 1 ]] && _t ' (directory, not a symlink)' || true)"
+    log '  configuration:  %s' "$cur_cfg"
+    log '  files:          %s' "$cur_var"
+    log '  logs:           %s' "$cur_log"
+    log '  marketplace:    %s' "$cur_mkt"
+
+    # ------------------------------------------------------------ plan
+    local -a plan=()
+    local mv_cfg=0 mv_var=0 mv_log=0 mv_mkt=0 local_define="$CONFIG_DIR/local_define.php"
+
+    [[ -f $cur_cfg/config_db.php ]] || die 'No config_db.php in %s - is GLPI installed?' "$cur_cfg"
+    if [[ $cur_cfg != "$CONFIG_DIR" ]]; then
+        dir_has_content "$CONFIG_DIR" && die '%s already exists and is not empty. Please sort this out by hand.' "$CONFIG_DIR"
+        mv_cfg=1; plan+=("$(_t 'move configuration %s -> %s' "$cur_cfg" "$CONFIG_DIR")")
+    fi
+    if [[ $cur_var != "$VAR_DIR" ]]; then
+        dir_has_content "$VAR_DIR" && die '%s already exists and is not empty. Please sort this out by hand.' "$VAR_DIR"
+        mv_var=1; plan+=("$(_t 'move files %s -> %s' "$cur_var" "$VAR_DIR")")
+        # Absolute paths below the old files directory in local_define.php
+        # would point into nowhere after the move.
+        if grep -qF -- "$cur_var" "$cur_cfg/local_define.php" 2>/dev/null; then
+            die '%s/local_define.php contains absolute paths below %s. Please change them to GLPI_VAR_DIR . "/..." first.' "$cur_cfg" "$cur_var"
+        fi
+    fi
+    if [[ $cur_log != "$GLPI_LOG_DIR" ]]; then
+        mv_log=1; plan+=("$(_t 'move logs %s -> %s' "$cur_log" "$GLPI_LOG_DIR")")
+    fi
+    if [[ $cur_mkt != "$MARKETPLACE_DIR" ]]; then
+        dir_has_content "$MARKETPLACE_DIR" && die '%s already exists and is not empty. Please sort this out by hand.' "$MARKETPLACE_DIR"
+        mv_mkt=1; plan+=("$(_t 'move marketplace %s -> %s' "$cur_mkt" "$MARKETPLACE_DIR")")
+    fi
+
+    local need_downstream=0
+    if ! grep -qF "'$CONFIG_DIR'" "$root/inc/downstream.php" 2>/dev/null \
+       && ! grep -qF "'$CONFIG_DIR/'" "$root/inc/downstream.php" 2>/dev/null; then
+        need_downstream=1; plan+=("$(_t 'write %s/inc/downstream.php' "$root")")
+    fi
+    local need_defines=0
+    if [[ $mv_var -eq 1 || $mv_log -eq 1 || $mv_mkt -eq 1 || ! -f $cur_cfg/local_define.php ]]; then
+        need_defines=1; plan+=("$(_t 'set GLPI_VAR_DIR, GLPI_LOG_DIR, GLPI_MARKETPLACE_DIR in %s' "$local_define")")
+    fi
+
+    local ver="" target=""
+    if [[ $need_link -eq 1 ]]; then
+        ver=$(glpi_tree_version "$root"); [[ -n $ver ]] || ver=unknown
+        target="$RELEASES_DIR/glpi-${ver}-$(date +%Y%m%d%H%M%S)"
+        plan+=("$(_t 'move %s -> %s and replace it with a symlink' "$GLPI_LINK" "$target")")
+    fi
+
+    # Plugins installed by hand have to live inside the release (GLPI ignores
+    # GLPI_PLUGINS_DIR when it builds GLPI_PLUGINS_DIRECTORIES); glpictl
+    # upgrade carries them over on every upgrade.
+    if dir_has_content "$root/plugins"; then
+        log '  manually installed plugins (carried over by upgrade): %s' \
+            "$(find "$root/plugins" -mindepth 1 -maxdepth 1 -type d -printf '%f ' | sed 's/ $//')"
+    fi
+
+    if [[ ${#plan[@]} -eq 0 ]]; then
+        good 'Layout is already as expected - nothing to do.'
+        return 0
+    fi
+
+    log '== Plan =='
+    local p; for p in "${plan[@]}"; do log '  - %s' "$p"; done
+
+    if [[ $DRY_RUN -eq 0 && $ASSUME_YES -eq 0 ]]; then
+        confirm 'Carry out the migration now?' || { log 'Cancelled.'; return 0; }
+    fi
+    [[ $DRY_RUN -eq 1 ]] && log '== Dry run - commands that would be executed =='
+
+    # ------------------------------------------------------------ execute
+    local num; num=$(date +%Y%m%d%H%M%S)
+    run mkdir -p "$BACKUP_DIR"
+    run tar czf "$BACKUP_DIR/glpi-premigrate-config-${num}.tar.gz" -C "$(dirname "$cur_cfg")" "$(basename "$cur_cfg")"
+    [[ -f $root/inc/downstream.php ]] && run cp -a "$root/inc/downstream.php" "$BACKUP_DIR/downstream.php.${num}"
+    [[ $DRY_RUN -eq 1 ]] || ok 'Configuration saved to %s' "$BACKUP_DIR"
+
+    trap '_emit 2 "${RED}$(_t "Aborted - maintenance mode stays on. Backup: %s" "$BACKUP_DIR")${NC}"' ERR
+    if [[ $DRY_RUN -eq 0 ]]; then
+        console "$root" maintenance:enable >/dev/null || warn 'Could not enable maintenance mode - continuing.'
+        ok 'Maintenance mode on'
+    fi
+
+    if [[ $mv_cfg -eq 1 ]]; then
+        run install -d -o "$WEB_USER" -g "$WEB_GROUP" -m 0755 "$CONFIG_DIR"
+        run find "$cur_cfg" -mindepth 1 -maxdepth 1 -exec mv -t "$CONFIG_DIR" -- {} +
+        run chown -R "$WEB_USER:$WEB_GROUP" "$CONFIG_DIR"
+        [[ $DRY_RUN -eq 1 ]] || ok 'Configuration moved to %s' "$CONFIG_DIR"
+    fi
+    if [[ $need_downstream -eq 1 ]]; then
+        if [[ $DRY_RUN -eq 1 ]]; then printf '    [dry-run] write %s/inc/downstream.php\n' "$root"
+        else write_downstream "$root"; ok 'downstream.php written'
+        fi
+    fi
+    if [[ $need_defines -eq 1 ]]; then
+        local ld_probe=$local_define
+        [[ $DRY_RUN -eq 1 && $mv_cfg -eq 1 ]] && ld_probe="$cur_cfg/local_define.php"
+        if [[ ! -f $ld_probe ]]; then
+            if [[ $DRY_RUN -eq 1 ]]; then printf '    [dry-run] create %s\n' "$local_define"
+            else
+                printf '<?php\n// Written by glpictl migrate.\n' > "$local_define"
+                chown "$WEB_USER:$WEB_GROUP" "$local_define"
+            fi
+        else
+            run cp -a "$local_define" "$BACKUP_DIR/local_define.php.${num}"
+        fi
+        set_define "$local_define" GLPI_VAR_DIR "$VAR_DIR" "$ld_probe"
+        set_define "$local_define" GLPI_LOG_DIR "$GLPI_LOG_DIR" "$ld_probe"
+        set_define "$local_define" GLPI_MARKETPLACE_DIR "$MARKETPLACE_DIR" "$ld_probe"
+        if [[ $DRY_RUN -eq 0 ]]; then
+            php -l "$local_define" >/dev/null || die '%s is broken after the change. Restore it from %s.' "$local_define" "$BACKUP_DIR"
+            ok '%s updated' "$local_define"
+        fi
+    fi
+    # Logs first: by default they live inside the files directory (_log).
+    if [[ $mv_log -eq 1 ]]; then
+        move_dir_content "$cur_log" "$GLPI_LOG_DIR"
+        [[ $DRY_RUN -eq 1 ]] || ok 'Logs moved to %s' "$GLPI_LOG_DIR"
+    fi
+    if [[ $mv_var -eq 1 ]]; then
+        move_dir_content "$cur_var" "$VAR_DIR"
+        [[ $DRY_RUN -eq 1 ]] || ok 'Files moved to %s' "$VAR_DIR"
+    fi
+    if [[ $mv_mkt -eq 1 ]]; then
+        move_dir_content "$cur_mkt" "$MARKETPLACE_DIR"
+        [[ $DRY_RUN -eq 1 ]] || ok 'Marketplace moved to %s' "$MARKETPLACE_DIR"
+    fi
+    if [[ $need_link -eq 1 ]]; then
+        run mkdir -p "$RELEASES_DIR"
+        run mv -T "$GLPI_LINK" "$target"
+        run ln -s "$target" "${GLPI_LINK}.tmp.$$"
+        run mv -T "${GLPI_LINK}.tmp.$$" "$GLPI_LINK"
+        [[ $DRY_RUN -eq 1 ]] || ok '%s -> %s' "$GLPI_LINK" "$target"
+    fi
+
+    trap - ERR
+    if [[ $DRY_RUN -eq 1 ]]; then
+        printf '    [dry-run] empty the GLPI cache directory\n'
+        good 'Dry run finished - nothing was changed.'
+        return 0
+    fi
+
+    # The compiled Symfony container in the cache holds paths relative to the
+    # cache directory. After moving things around they point into nowhere, and
+    # even "bin/console cache:clear" would load that broken container. The
+    # cache is disposable, so empty it directly.
+    local new_cache d
+    new_cache=$(glpi_current_dirs "$(readlink -f "$GLPI_LINK")" | sed -n 5p)
+    for d in "$cur_cache" "$new_cache"; do
+        [[ $d == /?*/?* && -d $d ]] && find "$d" -mindepth 1 -delete
+    done
+    ok 'Cache emptied (%s)' "$new_cache"
+
+    reload_web
+    if console "$GLPI_LINK" maintenance:disable >/dev/null; then ok 'Maintenance mode off'
+    else warn 'Could not disable maintenance mode - please check by hand!'
+    fi
+    good 'Migration finished.'
+
+    _emit 1 ""
+    _emit 1 "${ORANGE}$(_t 'Please check now:')${NC}"
+    _t '
+  1. The web server must follow symlinks. Apache: "Options +FollowSymLinks"
+     in the matching <Directory> block (check with: apachectl -S).
+     nginx: "disable_symlinks" is off by default.
+  2. Since GLPI 11 the document root is %s/public.
+  3. If open_basedir is set, it must include %s (php -i | grep open_basedir).
+  4. Cron jobs must call %s/bin/console or %s/front/cron.php.
+  5. Open GLPI and check Setup > Plugins and Setup > General > System.
+' "$GLPI_LINK" "$RELEASES_DIR" "$GLPI_LINK" "$GLPI_LINK"
+}
+
+# =============================================================== main
+
+main() {
+    parse_args "$@"
+
+    case $COMMAND in
+        help)    usage; exit 0 ;;
+        version) printf 'glpictl %s\n' "$GLPICTL_VERSION"; exit 0 ;;
+    esac
+
+    [[ $EUID -eq 0 ]] || die 'Must run as root.'
+
+    if [[ -n $CONFIG_FILE ]]; then
+        [[ -f $CONFIG_FILE ]] || die 'Configuration file %s not found.' "$CONFIG_FILE"
+        load_config "$CONFIG_FILE"
+    elif [[ -f $DEFAULT_CONFIG ]]; then
+        CONFIG_FILE=$DEFAULT_CONFIG
+        load_config "$CONFIG_FILE"
+    fi
+    apply_env_overrides
+    validate_config
+    load_translations
+
+    mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_FILE")"
+    touch "$LOG_FILE" && LOG_READY=1
+
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        [[ $CRON_MODE -eq 1 ]] && exit 0
+        die 'Another glpictl run is in progress.'
+    fi
+    trap cleanup EXIT
+
+    case $COMMAND in
+        upgrade)  cmd_upgrade ;;
+        rollback) cmd_rollback ;;
+        migrate)  cmd_migrate ;;
+    esac
+}
+
+# Run unless sourced (the test suite sources this file to test functions).
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
