@@ -122,8 +122,9 @@ glpictl ist mit erheblicher Unterstützung von **Claude** entstanden, einem
 KI-Modell von Anthropic: Große Teile von Code, Tests und Dokumentation hat
 Claude erzeugt; der Autor hat sie geprüft, getestet und betreibt sie
 produktiv. Commits tragen einen entsprechenden `Co-Authored-By`-Vermerk. Die
-Betriebserfahrung dahinter – ein Test- und ein Produktiv-GLPI mit
-automatischen Updates – ist menschlich.
+Anforderungen und das Konzept stammen aus dem Betrieb eines Test- und eines
+Produktiv-GLPI mit automatischen Updates; der Autor prüft, testet und
+betreibt das Werkzeug.
 
 ## Lizenz
 
